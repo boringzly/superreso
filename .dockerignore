@@ -1,0 +1,13 @@
+.git
+.venv
+.venv*/
+__pycache__/
+data/
+runs/
+*.tar
+*.tar.gz
+*.zip
+*.tif
+*.tiff
+*.pt
+*.pth

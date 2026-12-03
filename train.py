@@ -17,11 +17,12 @@ from torch.utils.data import DataLoader, DistributedSampler
 from filelock import FileLock
 
 from data import LR_SIZE, SCALE, PairedTiles, load_pairs, read_normalization, read_pair
-from model import SatelliteSR, bicubic_rgb, robust_loss
+from model import bicubic_rgb, make_model, robust_loss
 
 DEFAULT_DATA = Path(__file__).resolve().parent / 'data'
+DEFAULT_PRETRAINED = Path(__file__).resolve().parent / 'pretrained' / 'swinir_s_x4.pth'
 RESUME_FIELDS = ('epochs', 'batch', 'crop', 'repeats', 'seed', 'lr', 'min_lr', 'edge_weight',
-                 'limit_train', 'limit_val', 'width', 'blocks')
+                 'limit_train', 'limit_val', 'width', 'blocks', 'model', 'adapter_rank')
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -37,15 +38,18 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
         command.add_argument('--workers', type=int, default=4)
         command.add_argument('--threads', type=int, default=2)
-        command.add_argument('--eval-batch', type=int, default=4)
+        command.add_argument('--eval-batch', type=int, default=2)
     fit.add_argument('--output', type=Path, default=Path('runs/dy_x4'))
-    fit.add_argument('--epochs', type=int, default=120)
-    fit.add_argument('--batch', type=int, default=16, help='Samples per GPU')
+    fit.add_argument('--epochs', type=int, default=60)
+    fit.add_argument('--batch', type=int, default=4, help='Samples per GPU')
     fit.add_argument('--crop', type=int, default=64, help='LR crop side length in pixels')
     fit.add_argument('--repeats', type=int, default=2, help='Random crops per train tile per epoch')
+    fit.add_argument('--model', choices=('frair', 'residual'), default='frair')
+    fit.add_argument('--adapter-rank', type=int, default=4)
+    fit.add_argument('--pretrained', type=Path, default=DEFAULT_PRETRAINED)
     fit.add_argument('--width', type=int, default=64)
     fit.add_argument('--blocks', type=int, default=16)
-    fit.add_argument('--lr', type=float, default=2e-4)
+    fit.add_argument('--lr', type=float, default=5e-4)
     fit.add_argument('--min-lr', type=float, default=1e-6)
     fit.add_argument('--edge-weight', type=float, default=.05)
     fit.add_argument('--amp', choices=('auto', 'bf16', 'fp16', 'none'), default='auto')
@@ -212,6 +216,8 @@ def fit(args):
     require_positive(args, 'epochs', 'batch', 'crop', 'repeats', 'width', 'blocks')
     if not 8 <= args.crop <= LR_SIZE or not 0 <= args.min_lr <= args.lr or args.lr <= 0:
         raise ValueError('Require 8 <= LR crop <= 120 and 0 <= min-lr <= lr.')
+    if not 1 <= args.adapter_rank <= 60:
+        raise ValueError('adapter-rank must be between 1 and 60.')
     if args.edge_weight < 0 or args.save_every < 0:
         raise ValueError('edge-weight and save-every cannot be negative.')
     set_runtime(args)
@@ -241,11 +247,16 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     pairs, manifest_signature = load_pairs(args.data_root)
     normalization = read_normalization(args.data_root)
     config = {key: getattr(args, key) for key in RESUME_FIELDS}
-    model_config = {'width': args.width, 'blocks': args.blocks}
-    model = SatelliteSR(**model_config).to(device)
+    model_config = ({'architecture': 'frair', 'adapter_rank': args.adapter_rank} if args.model == 'frair'
+                    else {'architecture': 'residual', 'width': args.width, 'blocks': args.blocks})
+    initial = args.pretrained if args.model == 'frair' and not args.resume else None
+    if initial is not None and not initial.is_file():
+        raise FileNotFoundError(f'{initial}. Run python fetch_pretrained.py or use the offline image.')
+    model = make_model(model_config, pretrained=initial).to(device)
     if device.type == 'cuda':
         model.to(memory_format=torch.channels_last)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.min_lr)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     precision = str(dtype) if dtype is not None else 'float32'
@@ -263,7 +274,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     start_epoch, best_psnr, history = 1, -math.inf, []
     if args.resume:
         state = read_checkpoint(args.resume, device)
-        if (state['config'] != config or state['manifest_signature'] != manifest_signature
+        previous_config = {'model': 'residual', 'adapter_rank': 4} | state['config']
+        if (previous_config != config or state['manifest_signature'] != manifest_signature
                 or state['normalization'] != normalization or state['world_size'] != world or state['precision'] != precision):
             raise ValueError('Resume requires the original training settings, device count, precision and ×4 dataset.')
         model.load_state_dict(state['model'])
@@ -277,7 +289,10 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         indices = [local_rank] if device.type == 'cuda' else None
         wrapped = DistributedDataParallel(model, device_ids=indices, broadcast_buffers=False)
     if rank == 0:
-        print(f'train={len(train.pairs)} val={len(val)} GPUs/processes={world} device={device.type} precision={precision} '
+        trainable_count = sum(p.numel() for p in trainable)
+        parameter_count = sum(p.numel() for p in model.parameters())
+        print(f'model={args.model} trainable={trainable_count:,}/{parameter_count:,} '
+              f'train={len(train.pairs)} val={len(val)} GPUs/processes={world} device={device.type} precision={precision} '
               f'LR crop={args.crop} effective batch={args.batch * world} epochs={args.epochs}', flush=True)
         if start_epoch > args.epochs:
             print(f'Checkpoint already completed epoch {args.epochs}.', flush=True)
@@ -320,7 +335,7 @@ def run_eval(args):
     pairs, data_signature = load_pairs(args.data_root)
     if state['manifest_signature'] != data_signature or state['normalization'] != read_normalization(args.data_root):
         raise ValueError('Evaluation dataset does not match the checkpoint ×4 manifest and normalization.')
-    model = SatelliteSR(**state['model_config']).to(device)
+    model = make_model(state['model_config']).to(device)
     model.load_state_dict(state['model'])
     loader = make_loader(PairedTiles(subset(pairs[args.split], args.limit), state['normalization']),
                          batch=args.eval_batch, workers=args.workers, device=device)

@@ -10,7 +10,7 @@ from affine import Affine
 from rasterio.enums import ColorInterp
 
 from data import SCALE, normalize_lr
-from model import SatelliteSR
+from model import make_model
 from train import get_device, read_checkpoint
 
 
@@ -20,7 +20,7 @@ def predict(checkpoint: Path, source: Path, output: Path, device_name: str):
         raise FileExistsError(f'Choose a new output file: {output}')
     device = get_device(device_name)
     state = read_checkpoint(checkpoint, device)
-    model = SatelliteSR(**state['model_config']).to(device).eval()
+    model = make_model(state['model_config']).to(device).eval()
     model.load_state_dict(state['model'])
     with rasterio.open(source) as src:
         if src.count != 4 or src.dtypes != ('uint16',) * 4:

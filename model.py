@@ -47,3 +47,13 @@ def robust_loss(prediction: torch.Tensor, target: torch.Tensor, edge_weight: flo
     horizontal = residual[..., 1:] - residual[..., :-1]
     vertical = residual[..., 1:, :] - residual[..., :-1, :]
     return pixel + edge_weight * (horizontal.abs().mean() + vertical.abs().mean()) / 2
+
+
+def make_model(config: dict, pretrained=None) -> nn.Module:
+    architecture = config.get('architecture', 'residual')
+    if architecture == 'residual':
+        return SatelliteSR(width=config['width'], blocks=config['blocks'])
+    if architecture == 'frair':
+        from frair import FraIRSatelliteSR
+        return FraIRSatelliteSR(adapter_rank=config['adapter_rank'], pretrained=pretrained)
+    raise ValueError(f'Unsupported architecture: {architecture}')
