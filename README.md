@@ -104,6 +104,18 @@ python predict.py --checkpoint runs/dy_x4/best.pt \
 
 推理输出为保留投影和地理范围的 3 波段 RGB GeoTIFF。若权重来自 K3s，填写实际的权重路径，例如 `dongying-runs/dy_x4/best.pt`。
 
+### 周期网格校正
+
+原 FraIR 第 46 轮权重可配合 `predict.py --degrid` 使用。推理时从每张输出的平坦区域估计 4×4 周期亮度与色彩偏差，在低对比度区域减去零均值校正，并保护高对比度轮廓和无效像元附近区域。校正使用原权重，输出仍为带投影、地理范围和有效像元掩膜的 RGB GeoTIFF。 [上采样周期性伪影研究](https://distill.pub/2016/deconv-checkerboard/)
+
+```bash
+BASELINE='/实际路径/dongying-runs/dy_x4_rerun_20261204_014359/best.pt'
+python predict.py --checkpoint "$BASELINE" --input "$LR_FILE" \
+  --output runs/example_sr_degrid.tif --device cpu --degrid
+```
+
+校正参数在 89 对验证样本上确定。90 对独立测试样本的平均 4 像元周期亮度残差从 0.836 降到 0.308 灰度级，RGB PSNR 从 17.613 升到 17.619 dB，SSIM 从 0.4574 升到 0.4636，强边缘 F1 从 0.1015 变为 0.1006。周期残差的统计方法是从亮度减去 5×5 局部均值，按输出像元在 4×4 周期内的位置分别取均值，再计算这些均值的标准差。
+
 ## 清晰度对照
 
 同一份数据上，先用已完成的 64×64 LR 裁块、梯度损失权重 0.05 的 FraIR 作为基线。对照组用 96×96 的 LR 裁块（对应 384×384 HR），将梯度损失权重调到 0.20，每卡批大小保持 4。保留每 15 轮的权重，便于按验证集的边缘表现挑选结果。

@@ -10,12 +10,13 @@ from affine import Affine
 from rasterio.enums import ColorInterp
 
 from data import SCALE, normalize_lr
+from degrid import suppress_periodic_grid
 from model import make_model
 from train import get_device, read_checkpoint
 
 
 @torch.inference_mode()
-def predict(checkpoint: Path, source: Path, output: Path, device_name: str):
+def predict(checkpoint: Path, source: Path, output: Path, device_name: str, *, degrid: bool = False):
     if output.exists() or output.resolve() == source.resolve():
         raise FileExistsError(f'Choose a new output file: {output}')
     device = get_device(device_name)
@@ -32,7 +33,10 @@ def predict(checkpoint: Path, source: Path, output: Path, device_name: str):
         world = src.transform * Affine.scale(1 / SCALE)
         crs = src.crs
     lr = normalize_lr(image, state['normalization']).unsqueeze(0).to(device)
-    rgb = model(lr)[0].clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
+    prediction = model(lr)
+    if degrid:
+        prediction = suppress_periodic_grid(prediction, torch.from_numpy(valid)[None, None].to(device))
+    rgb = prediction[0].clamp(0, 1).mul(255).round().to(torch.uint8).cpu().numpy()
     mask = np.repeat(np.repeat(valid, SCALE, axis=0), SCALE, axis=1)
     rgb[:, ~mask] = 0
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -53,5 +57,6 @@ if __name__ == '__main__':
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')
+    parser.add_argument('--degrid', action='store_true', help='Suppress the ×4 periodic grid using flat image areas')
     args = parser.parse_args()
-    predict(args.checkpoint, args.input, args.output, args.device)
+    predict(args.checkpoint, args.input, args.output, args.device, degrid=args.degrid)
