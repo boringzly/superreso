@@ -16,7 +16,8 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from filelock import FileLock
 
-from data import LR_SIZE, SCALE, PairedTiles, load_pairs, read_normalization, read_pair
+from data import LR_SIZE, SCALE, PairedTiles, load_pairs, read_edge_regions, read_normalization, read_pair
+from edge_metrics import StrongEdges
 from model import bicubic_rgb, make_model, robust_loss
 
 DEFAULT_DATA = Path(__file__).resolve().parent / 'data'
@@ -54,7 +55,10 @@ def build_parser() -> argparse.ArgumentParser:
     fit.add_argument('--edge-weight', type=float, default=.05)
     fit.add_argument('--amp', choices=('auto', 'bf16', 'fp16', 'none'), default='auto')
     fit.add_argument('--seed', type=int, default=314159)
-    fit.add_argument('--resume', type=Path)
+    checkpoints = fit.add_mutually_exclusive_group()
+    checkpoints.add_argument('--resume', type=Path)
+    checkpoints.add_argument('--init-weights', type=Path, help='Start a new optimizer from a trained ×4 checkpoint')
+    fit.add_argument('--edge-regions', type=Path, help='Train-only JSON with aligned areas for gradient supervision')
     fit.add_argument('--save-every', type=int, default=0, help='Optional numbered checkpoint interval')
     fit.add_argument('--limit-train', type=int, default=0, help='Use a small subset for a smoke run')
     fit.add_argument('--limit-val', type=int, default=0, help='Use a small subset for a smoke run')
@@ -141,34 +145,42 @@ def rgb_scores(pred, target, window):
 
 
 @torch.inference_mode()
-def evaluate(model, loader, device):
+def evaluate(model, loader, device, *, report_edges=False):
     model.eval()
     window = filter_window(device)
-    total = torch.zeros(4, dtype=torch.float64, device=device)
+    edges = StrongEdges(device) if report_edges else None
+    keys = ['psnr', 'ssim', 'bicubic_psnr', 'bicubic_ssim']
+    if report_edges:
+        keys.extend(('edge_precision', 'edge_recall', 'edge_f1'))
+    total = torch.zeros(len(keys), dtype=torch.float64, device=device)
     images = 0
     for lr, hr, _ in loader:
         lr, hr = batch_to_device(lr, hr, device)
-        total[:2] += rgb_scores(model(lr), hr, window)
-        total[2:] += rgb_scores(bicubic_rgb(lr), hr, window)
+        prediction = model(lr)
+        total[:2] += rgb_scores(prediction, hr, window)
+        total[2:4] += rgb_scores(bicubic_rgb(lr), hr, window)
+        if edges is not None:
+            total[4:] += edges.scores(prediction, edges.reference(hr))
         images += lr.size(0)
     if not images:
         raise ValueError('No examples to evaluate.')
     scores = [float(value) for value in (total / images).tolist()]
     if not all(math.isfinite(value) for value in scores):
         raise RuntimeError('Non-finite validation metrics.')
-    return dict(zip(('psnr', 'ssim', 'bicubic_psnr', 'bicubic_ssim'), scores)) | {'images': images}
+    return dict(zip(keys, scores)) | {'images': images}
 
 
 def train_epoch(model, loader, optimizer, scaler, device, dtype, distributed, edge_weight):
     model.train()
     totals = torch.zeros(2, device=device)
-    for lr, hr, _ in loader:
+    for lr, hr, _, *extras in loader:
         lr, hr = batch_to_device(lr, hr, device)
+        mask = extras[0].to(device, non_blocking=True) if extras else None
         optimizer.zero_grad(set_to_none=True)
         context = torch.autocast(device_type=device.type, dtype=dtype) if dtype is not None else nullcontext()
         with context:
             prediction = model(lr)
-        loss = robust_loss(prediction, hr, edge_weight)
+        loss = robust_loss(prediction, hr, edge_weight, mask)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -220,6 +232,8 @@ def fit(args):
         raise ValueError('adapter-rank must be between 1 and 60.')
     if args.edge_weight < 0 or args.save_every < 0:
         raise ValueError('edge-weight and save-every cannot be negative.')
+    if args.edge_regions is not None and args.edge_weight == 0:
+        raise ValueError('Aligned gradient supervision requires a positive edge-weight.')
     set_runtime(args)
     world = int(os.environ.get('WORLD_SIZE', '1'))
     rank = int(os.environ.get('RANK', '0'))
@@ -247,12 +261,26 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     pairs, manifest_signature = load_pairs(args.data_root)
     normalization = read_normalization(args.data_root)
     config = {key: getattr(args, key) for key in RESUME_FIELDS}
+    edge_regions = None
+    if args.edge_regions is not None:
+        edge_regions, config['edge_regions_sha256'] = read_edge_regions(args.edge_regions, pairs['train'],
+                                                                       manifest_signature)
+    report_edges = edge_regions is not None
     model_config = ({'architecture': 'frair', 'adapter_rank': args.adapter_rank} if args.model == 'frair'
                     else {'architecture': 'residual', 'width': args.width, 'blocks': args.blocks})
-    initial = args.pretrained if args.model == 'frair' and not args.resume else None
+    initial = args.pretrained if args.model == 'frair' and not (args.resume or args.init_weights) else None
     if initial is not None and not initial.is_file():
         raise FileNotFoundError(f'{initial}. Run python fetch_pretrained.py or use the offline image.')
     model = make_model(model_config, pretrained=initial).to(device)
+    initialized_from = None
+    if args.init_weights:
+        state = read_checkpoint(args.init_weights, torch.device('cpu'))
+        if (state['manifest_signature'] != manifest_signature or state['normalization'] != normalization
+                or state['model_config'] != model_config):
+            raise ValueError('Initial weights must match the ×4 dataset and model configuration.')
+        model.load_state_dict(state['model'])
+        initialized_from = str(args.init_weights)
+        del state
     if device.type == 'cuda':
         model.to(memory_format=torch.channels_last)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -260,7 +288,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.epochs, eta_min=args.min_lr)
     scaler = torch.amp.GradScaler('cuda', enabled=dtype == torch.float16)
     precision = str(dtype) if dtype is not None else 'float32'
-    train = PairedTiles(subset(pairs['train'], args.limit_train), normalization, crop=args.crop, repeats=args.repeats, seed=args.seed)
+    train = PairedTiles(subset(pairs['train'], args.limit_train), normalization, crop=args.crop, repeats=args.repeats,
+                        seed=args.seed, edge_regions=edge_regions)
     sampler = DistributedSampler(train, num_replicas=world, rank=rank, seed=args.seed)
     train_loader = make_loader(train, batch=args.batch, workers=args.workers, device=device, sampler=sampler)
     val = PairedTiles(subset(pairs['val'], args.limit_val), normalization)
@@ -271,7 +300,7 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         raise FileExistsError(f'{output} already has last.pt. Use --resume with that file or a new --output.')
     if world > 1:
         dist.barrier()
-    start_epoch, best_psnr, history = 1, -math.inf, []
+    start_epoch, best_psnr, best_edge_f1, history = 1, -math.inf, -math.inf, []
     if args.resume:
         state = read_checkpoint(args.resume, device)
         previous_config = {'model': 'residual', 'adapter_rank': 4} | state['config']
@@ -284,6 +313,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         scaler.load_state_dict(state['scaler'])
         start_epoch = state['epoch'] + 1
         best_psnr, history = state['best_psnr'], state['history']
+        best_edge_f1 = state.get('best_edge_f1', -math.inf)
+        initialized_from = state.get('initialized_from')
     wrapped = model
     if world > 1:
         indices = [local_rank] if device.type == 'cuda' else None
@@ -294,6 +325,13 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         print(f'model={args.model} trainable={trainable_count:,}/{parameter_count:,} '
               f'train={len(train.pairs)} val={len(val)} GPUs/processes={world} device={device.type} precision={precision} '
               f'LR crop={args.crop} effective batch={args.batch * world} epochs={args.epochs}', flush=True)
+        if report_edges:
+            covered = sum(bool(edge_regions[pair.id]) for pair in train.pairs)
+            print(f'aligned_edge_tiles={covered}/{len(train.pairs)} edge_weight={args.edge_weight}', flush=True)
+        if args.init_weights:
+            baseline = evaluate(model, val_loader, device, report_edges=report_edges)
+            edge_line = f" edge F1={baseline['edge_f1']:.4f}" if report_edges else ''
+            print(f"initial val PSNR={baseline['psnr']:.3f} dB SSIM={baseline['ssim']:.4f}{edge_line}", flush=True)
         if start_epoch > args.epochs:
             print(f'Checkpoint already completed epoch {args.epochs}.', flush=True)
     for epoch in range(start_epoch, args.epochs + 1):
@@ -304,9 +342,12 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         loss = train_epoch(wrapped, train_loader, optimizer, scaler, device, dtype, world > 1, args.edge_weight)
         scheduler.step()
         if rank == 0:
-            scores = evaluate(model, val_loader, device)
+            scores = evaluate(model, val_loader, device, report_edges=report_edges)
             improved = scores['psnr'] > best_psnr
             best_psnr = max(scores['psnr'], best_psnr)
+            improved_edges = report_edges and scores['edge_f1'] > best_edge_f1
+            if improved_edges:
+                best_edge_f1 = scores['edge_f1']
             row = {'epoch': epoch, 'lr': lr, 'train_loss': loss, **scores, 'seconds': round(perf_counter() - start, 2)}
             history.append(row)
             weights = model.state_dict()
@@ -314,14 +355,22 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
                      'epoch': epoch, 'best_psnr': best_psnr, 'history': history, 'config': config,
                      'manifest_signature': manifest_signature, 'optimizer': optimizer.state_dict(),
                      'scheduler': scheduler.state_dict(), 'scaler': scaler.state_dict(), 'world_size': world, 'precision': precision}
+            if initialized_from is not None:
+                state['initialized_from'] = initialized_from
+            if report_edges:
+                state['best_edge_f1'] = best_edge_f1
             if improved:
                 save_checkpoint(state, output / 'best.pt')
+            if improved_edges:
+                save_checkpoint(state, output / 'best_edge.pt')
             save_checkpoint(state, last_path)
             if args.save_every and epoch % args.save_every == 0:
                 save_checkpoint(state, output / f'epoch_{epoch:03}.pt')
             write_history(history, output / 'metrics.csv')
+            edge_line = f" edge F1={scores['edge_f1']:.4f} recall={scores['edge_recall']:.4f}" if report_edges else ''
             print(f"epoch {epoch:03}/{args.epochs} loss={loss:.5f} val PSNR={scores['psnr']:.3f} dB "
-                  f"SSIM={scores['ssim']:.4f} bicubic={scores['bicubic_psnr']:.3f} dB seconds={row['seconds']}", flush=True)
+                  f"SSIM={scores['ssim']:.4f} bicubic={scores['bicubic_psnr']:.3f} dB{edge_line} seconds={row['seconds']}",
+                  flush=True)
         if world > 1:
             dist.barrier()
 

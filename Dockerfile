@@ -11,7 +11,7 @@ COPY requirements-container.txt ./
 RUN python -m pip install --no-cache-dir --only-binary=:all: \
     --target /opt/dongying_vendor -r requirements-container.txt \
     && python -c 'import rasterio, torch; assert torch.version.cuda == "12.8"; print(rasterio.__version__)'
-COPY data.py frair.py model.py train.py predict.py train_2gpu.sh fetch_pretrained.py ./
+COPY data.py frair.py model.py train.py edge_metrics.py compare_detail.py predict.py train_2gpu.sh fetch_pretrained.py ./
 COPY third_party ./third_party
 RUN python fetch_pretrained.py
 CMD ["python", "train.py", "check", "--data-root", "/data"]

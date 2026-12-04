@@ -17,6 +17,11 @@ namespace=${SR_NAMESPACE:-default}
 job=${SR_JOB_NAME:-dongying-x4-$(date -u +%Y%m%d-%H%M%S)}
 runtime=${SR_RUNTIME_CLASS:-}
 dry=${SR_DRY_RUN:-0}
+source_dir=${SR_SOURCE_DIR:-}
+if [[ -n $source_dir && ( $source_dir != /* || $source_dir == / ) ]]; then
+  printf 'SR_SOURCE_DIR must be an absolute source directory on the GPU node.\n' >&2
+  exit 2
+fi
 
 if [[ $dry == 1 ]]; then
   runtime=${runtime:-nvidia}
@@ -36,11 +41,11 @@ else
 fi
 
 emit_job() {
-  python3 - "$node" "$data" "$runs" "$namespace" "$job" "$runtime" "$@" <<'PY'
+  python3 - "$node" "$data" "$runs" "$namespace" "$job" "$runtime" "$source_dir" "$@" <<'PY'
 import json
 import sys
 
-node, data, runs, namespace, job, runtime, *options = sys.argv[1:]
+node, data, runs, namespace, job, runtime, source_dir, *options = sys.argv[1:]
 program = '/opt/dongying_x4/train_2gpu.sh'
 pod = {
     'automountServiceAccountToken': False,
@@ -72,6 +77,12 @@ pod = {
 }
 if runtime != 'default':
     pod['runtimeClassName'] = runtime
+if source_dir:
+    trainer = pod['containers'][0]
+    trainer['command'] = ['bash', '/training-source/train_2gpu.sh']
+    trainer['args'][0:0] = ['--pretrained', '/opt/dongying_x4/pretrained/swinir_s_x4.pth']
+    trainer['volumeMounts'].append({'name': 'training-source', 'mountPath': '/training-source', 'readOnly': True})
+    pod['volumes'].append({'name': 'training-source', 'hostPath': {'path': source_dir, 'type': 'Directory'}})
 job_spec = {'apiVersion': 'batch/v1', 'kind': 'Job', 'metadata': {'name': job, 'namespace': namespace},
             'spec': {'backoffLimit': 0, 'template': {'spec': pod}}}
 print(json.dumps(job_spec, ensure_ascii=False, indent=2))

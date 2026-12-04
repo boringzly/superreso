@@ -39,11 +39,30 @@ class SatelliteSR(nn.Module):
         return bicubic_rgb(lr) + self.up(self.body(initial) + initial)
 
 
-def robust_loss(prediction: torch.Tensor, target: torch.Tensor, edge_weight: float) -> torch.Tensor:
+def aligned_gradient_loss(residual, target, edge_mask):
+    luminance = target.new_tensor((.2126, .7152, .0722))[None, :, None, None]
+    errors = (residual * luminance).sum(dim=1)
+    reference = (target * luminance).sum(dim=1)
+    mask = edge_mask.repeat_interleave(SCALE, dim=-2).repeat_interleave(SCALE, dim=-1).bool()
+    horizontal = mask[..., :-1] & mask[..., 1:]
+    vertical = mask[..., :-1, :] & mask[..., 1:, :]
+    losses = []
+    for axis, valid in ((-1, horizontal), (-2, vertical)):
+        contrast = torch.diff(reference, dim=axis).abs()
+        weight = (1 + (20 * contrast).clamp(max=3)) * valid
+        # Avoid a disproportionate gradient update when only a small corner of a crop is aligned.
+        losses.append((torch.diff(errors, dim=axis).abs() * weight).sum()
+                      / weight.sum().clamp_min(.15 * valid.numel()))
+    return (losses[0] + losses[1]) / 2
+
+
+def robust_loss(prediction: torch.Tensor, target: torch.Tensor, edge_weight: float, edge_mask=None) -> torch.Tensor:
     residual = prediction.float() - target.float()
     pixel = (residual.square() + 1e-6).sqrt().mean()
     if not edge_weight:
         return pixel
+    if edge_mask is not None:
+        return pixel + edge_weight * aligned_gradient_loss(residual, target.float(), edge_mask)
     horizontal = residual[..., 1:] - residual[..., :-1]
     vertical = residual[..., 1:, :] - residual[..., :-1, :]
     return pixel + edge_weight * (horizontal.abs().mean() + vertical.abs().mean()) / 2

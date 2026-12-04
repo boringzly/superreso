@@ -127,6 +127,28 @@ python compare_detail.py --data-root "$DATA_ROOT" --split val \
 
 对照脚本报告 PSNR、SSIM 和边缘精确率、召回率及 F1，同时给出原始双三次与基于训练集线性校色的双三次分数。边缘使用航片亮度梯度的第 90 百分位作阈值（最低为 2/255），匹配容许各方向相差 2 个 HR 像元。挑选权重时结合 F1、精确率和同位置的道路、建筑、岸线局部图。确定权重后再用 `--split test` 评估。
 
+## 局部对齐后的细节微调
+
+上一组大裁块和全图梯度损失对照的独立测试 PSNR 基本持平，强边缘 F1 从 0.1015 降至 0.0926。这组从原 FraIR 第 46 轮 `best.pt` 初始化，使用 64×64 LR 裁块、每卡批大小 4，重新初始化优化器，以较低学习率微调 24 轮。
+
+像素损失使用全部训练对。额外的亮度梯度匹配只在卫星和下采样航片局部相关峰可靠且估计偏移不超过 0.55 个 LR 像元的区域使用，并给航片强边缘更大权重。当前掩膜覆盖 540/711 个训练切片的 1,046 个区域。训练、验证和测试沿用原始划分。 [真实影像超分配准研究](https://openaccess.thecvf.com/content/ACCV2024/papers/Elezabi_Enhanced_Super-Resolution_Training_via_Mimicked_Alignment_for_Real-World_Scenes_ACCV_2024_paper.pdf) · [超分梯度监督研究](https://openaccess.thecvf.com/content_CVPR_2020/papers/Ma_Structure-Preserving_Super_Resolution_With_Gradient_Guidance_CVPR_2020_paper.pdf)
+
+把含 `edge_regions.json` 的训练源码目录放到 GPU 节点，记为 `SOURCE_ROOT`。旧镜像继续提供 PyTorch 和 CUDA 环境。通过更新的 `k3s_train.sh` 将源码目录只读挂载到容器，在 K3s 控制面提交。
+
+```bash
+SOURCE_ROOT='/GPU节点上的绝对路径/dongying_x4_aligned'
+SR_SOURCE_DIR="$SOURCE_ROOT" SR_JOB_NAME=dongying-x4-aligned bash k3s_train.sh \
+  "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
+  --init-weights /runs/dy_x4_rerun_20261204_014359/best.pt \
+  --edge-regions /training-source/edge_regions.json \
+  --epochs 24 --batch 4 --crop 64 --lr 0.00008 --min-lr 0.000004 \
+  --edge-weight 0.15 --save-every 6 --output /runs/dy_x4_aligned
+```
+
+日志先打印原权重的验证结果，再打印各轮的强边缘 F1 和召回。训练结果中 `best_edge.pt` 按验证集 F1 选择，`best.pt` 按验证集 PSNR 选择。用上面的对照脚本比较这两个权重与原权重，结合边缘精确率和同位置局部图定版，最后在固定测试集上复核。中断后用同样设置将 `--init-weights` 换成 `--resume /runs/dy_x4_aligned/last.pt`。
+
+若要重生成掩膜，在安装了 OpenCV 的训练 Python 环境执行 `python prepare_edge_regions.py --data-root "$DATA_ROOT" --output edge_regions.json`。生产训练时直接使用已生成的掩膜。
+
 ## 小样本模型
 
 默认方法是 CVPRW 2026 的 FraIR 在东营四波段数据上的适配。使用公开的 SwinIR-S ×4 权重初始化，冻结主干。在注意力和前馈网络前加入论文的低秩重参数化形式，并学习卫星四波段到 RGB 的映射与颜色校正。默认可训练 14,667 个参数，约占模型参数的 1.55%。 [FraIR 论文](https://openaccess.thecvf.com/content/CVPR2026W/NTIRE/papers/Korkmaz_FraIR_Fourier_Recomposition_Adapter_for_Image_Restoration_CVPRW_2026_paper.pdf) · [SwinIR 官方权重](https://github.com/JingyunLiang/SwinIR/releases/tag/v0.0)

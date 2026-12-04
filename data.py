@@ -73,6 +73,25 @@ def read_normalization(root: Path) -> dict[str, list[float]]:
     return {'low': low.tolist(), 'high': high.tolist()}
 
 
+def read_edge_regions(path, pairs, manifest_signature):
+    raw = path.read_bytes()
+    payload = json.loads(raw)
+    regions = payload['regions']
+    if (payload['version'] != 1 or payload['manifest_signature'] != manifest_signature
+            or regions.keys() != {pair.id for pair in pairs}):
+        raise ValueError('Edge regions must cover only the original ×4 training tiles.')
+    for boxes in regions.values():
+        for box in boxes:
+            if len(box) != 4 or not all(type(value) is int for value in box):
+                raise ValueError(f'Invalid LR edge region: {box}')
+            left, top, right, bottom = box
+            if not (0 <= left < right <= LR_SIZE and 0 <= top < bottom <= LR_SIZE):
+                raise ValueError(f'LR edge region outside the tile: {box}')
+    if not any(regions.values()):
+        raise ValueError('Edge regions contain no aligned training area.')
+    return regions, hashlib.sha256(raw).hexdigest()
+
+
 def normalize_lr(dn: np.ndarray, normalization: dict[str, list[float]]) -> torch.Tensor:
     low = np.asarray(normalization['low'], dtype='float32')[:, None, None]
     high = np.asarray(normalization['high'], dtype='float32')[:, None, None]
@@ -93,12 +112,13 @@ def read_pair(pair: Pair) -> tuple[np.ndarray, np.ndarray]:
 
 
 class PairedTiles(Dataset):
-    def __init__(self, pairs, normalization, *, crop=0, repeats=1, seed=0):
+    def __init__(self, pairs, normalization, *, crop=0, repeats=1, seed=0, edge_regions=None):
         self.pairs = pairs
         self.normalization = normalization
         self.crop = crop
         self.repeats = repeats
         self.seed = seed
+        self.edge_regions = edge_regions
         self.epoch = torch.zeros((), dtype=torch.int64).share_memory_()
 
     def set_epoch(self, epoch: int) -> None:
@@ -107,9 +127,14 @@ class PairedTiles(Dataset):
     def __len__(self) -> int:
         return len(self.pairs) * self.repeats
 
-    def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor, str]:
+    def __getitem__(self, index: int):
         pair = self.pairs[index % len(self.pairs)]
         lr, hr = read_pair(pair)
+        mask = None
+        if self.edge_regions is not None:
+            mask = np.zeros((LR_SIZE, LR_SIZE), dtype=np.uint8)
+            for left, top, right, bottom in self.edge_regions[pair.id]:
+                mask[top:bottom, left:right] = 1
         if self.crop:
             rng = random.Random(self.seed + int(self.epoch.item()) * 1_000_003 + index)
             y, x = (rng.randrange(LR_SIZE - self.crop + 1) for _ in range(2))
@@ -118,6 +143,14 @@ class PairedTiles(Dataset):
             rotation = rng.randrange(4)
             lr = np.rot90(lr, rotation, axes=(-2, -1))
             hr = np.rot90(hr, rotation, axes=(-2, -1))
-            if rng.randrange(2):
+            flip = rng.randrange(2)
+            if flip:
                 lr, hr = lr[:, :, ::-1], hr[:, :, ::-1]
-        return normalize_lr(lr, self.normalization), torch.from_numpy(hr.astype('float32') / 255), pair.id
+            if mask is not None:
+                mask = np.rot90(mask[y:y + self.crop, x:x + self.crop], rotation)
+                if flip:
+                    mask = mask[:, ::-1]
+        sample = normalize_lr(lr, self.normalization), torch.from_numpy(hr.astype('float32') / 255), pair.id
+        if mask is not None:
+            return (*sample, torch.from_numpy(mask.copy()))
+        return sample
