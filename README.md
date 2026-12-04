@@ -1,16 +1,66 @@
 # 东营卫星影像 ×4 超分训练
 
-这套代码使用 890 对 ×4 GeoTIFF。共享盘上的 ZIP 提供这些 GeoTIFF。K3s 离线镜像包含最新代码和预训练权重。每个样本从 0.8 米/像元的 4 波段卫星 LR 重建 0.2 米/像元的航片 RGB。沿用 711 对训练、89 对验证、90 对测试的空间划分。
+从 0.8 米/像元的 4 波段卫星影像重建 0.2 米/像元的航片 RGB。数据集包含 890 对 GeoTIFF，按空间划分为 711 对训练、89 对验证、90 对测试。默认使用 FraIR 适配预训练的 SwinIR-S ×4。
 
-K3s 部署见 [离线导入和启动说明](K3S.md)。
+## K3s 首次启动
 
-## 在 Ubuntu 上运行
+**已有离线镜像就直接导入 K3s，无需先打镜像。** 配套离线训练包里的 `dongying_x4_cu128_amd64.tar` 已经包含训练代码、依赖和预训练权重。只有运行代码或依赖发生变化，或者手头没有镜像归档时，才走[镜像重建流程](K3S.md#重建镜像)。
 
-把 ZIP 上传到 GPU 机器有余量的数据盘，解压后进入 `dongying_x4`。代码默认读取同目录下的 `data`。使用已有数据目录时，给各命令加 `--data-root /实际路径`，目录应包含 `manifest.csv`、`normalization.json` 和 `x4/`。
+### 1. 把四个文件放到 GPU 节点的数据盘
 
-如果已有可识别两张 4090 的 PyTorch 2.9 环境，可以直接使用。以下命令在当前数据盘目录里建立隔离环境，使用 PyTorch 的 CUDA 12.8 wheel。
+| 文件 | 用途 |
+| --- | --- |
+| `dongying_x4_cu128_amd64.tar` | 已打包的 Linux amd64 镜像，约 4.51 GB |
+| `dongying_x4_cu128_amd64.tar.sha256` | 镜像校验文件 |
+| `dongying_x4_training.zip` | 提取其中的 `dongying_x4/data/` 作为训练数据 |
+| `k3s_train.sh` | 在指定 GPU 节点创建双卡训练 Job |
+
+以下命令在这四个文件所在目录执行。GPU 节点需要在 K3s 中暴露至少 2 个 `nvidia.com/gpu`。建议给 K3s 的 containerd 存储留约 15 GB 可用空间。镜像自带 CUDA 12.8 运行库，支持 CUDA 13.2 的宿主驱动可以使用，宿主机无需安装 `nvcc`。 [K3s GPU 运行时](https://docs.k3s.io/advanced#nvidia-container-runtime) · [NVIDIA CUDA 兼容性](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
+
+### 2. 校验并导入镜像，再解压数据
 
 ```bash
+sha256sum -c dongying_x4_cu128_amd64.tar.sha256
+k3s ctr -n k8s.io images import dongying_x4_cu128_amd64.tar
+k3s ctr -n k8s.io images ls | grep -F 'docker.io/library/dongying-superreso:x4-cu128'
+
+unzip -n dongying_x4_training.zip 'dongying_x4/data/*'
+DATA_ROOT="$PWD/dongying_x4/data"
+RUN_ROOT="$PWD/dongying-runs"
+mkdir -p "$RUN_ROOT"
+
+k3s kubectl get nodes -o 'custom-columns=NODE:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu'
+```
+
+镜像、数据和结果目录应位于同一个 GPU 节点。镜像已在该节点导入且标签可查时，可以跳过重复导入。 [K3s 镜像导入](https://docs.k3s.io/add-ons/import-images)
+
+### 3. 先跑一轮双卡检查
+
+把 `GPU_NODE` 换成上一步显示的节点名。检查任务使用 16 对训练样本和 4 对验证样本，结果写到 `dongying-runs/smoke/`。
+
+```bash
+GPU_NODE='实际的 GPU 节点名'
+SR_JOB_NAME=dongying-x4-smoke bash k3s_train.sh "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
+  --epochs 1 --limit-train 16 --limit-val 4 --output /runs/smoke
+k3s kubectl logs -f job/dongying-x4-smoke
+k3s kubectl get job dongying-x4-smoke
+```
+
+### 4. 检查任务完成后启动正式训练
+
+```bash
+SR_JOB_NAME=dongying-x4-train bash k3s_train.sh "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT"
+k3s kubectl logs -f job/dongying-x4-train
+```
+
+正式训练默认双卡 BF16、每卡批大小 4、LR 裁块 64×64、60 轮。训练结果保存在 `dongying-runs/dy_x4/`，包括 `best.pt`、`last.pt` 和 `metrics.csv`。续训、RuntimeClass 和镜像重建见 [K3s 详细说明](K3S.md)。
+
+## 直接用 Python 运行
+
+使用该方式时，在源码仓库目录执行。`DATA_ROOT` 指向包含 `manifest.csv`、`normalization.json` 和 `x4/` 的目录。已有能识别两张 4090 的 PyTorch 2.9 环境时，可以跳过虚拟环境和 PyTorch 安装。
+
+```bash
+DATA_ROOT='/实际路径/dongying_x4/data'
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -19,53 +69,34 @@ python -m pip install 'torch==2.9.1+cu128' \
   --extra-index-url https://pypi.org/simple
 python -m pip install -r requirements.txt
 python fetch_pretrained.py
-python train.py check
+python train.py check --data-root "$DATA_ROOT"
 ```
 
-`check` 应当列出 2 张 CUDA 设备、NCCL 和三组样本计数。可用 `python train.py check --all` 逐个读取全部训练包影像。[PyTorch 安装文档](https://docs.pytorch.org/get-started/previous-versions/)
-
-先跑一轮双卡冒烟测试，确认 NCCL、BF16、读取和保存都能工作。
+`check` 会列出 CUDA 设备、NCCL 和三组样本计数。附加 `--all` 可逐个读取全部样本。训练由 `torchrun` 在单机双卡上启动。 [PyTorch 安装文档](https://docs.pytorch.org/get-started/previous-versions/) · [torchrun 文档](https://docs.pytorch.org/docs/2.9/elastic/run.html)
 
 ```bash
-bash train_2gpu.sh --epochs 1 --limit-train 16 --limit-val 4 --output runs/smoke
+bash train_2gpu.sh --data-root "$DATA_ROOT" --epochs 1 --limit-train 16 --limit-val 4 --output runs/smoke
+bash train_2gpu.sh --data-root "$DATA_ROOT" --output runs/dy_x4
 ```
 
-正式训练默认双卡、每卡 4 个样本、64×64 的 LR 随机裁块和 60 轮。4090 默认使用 BF16。单机使用 `torchrun` 启动，每卡对应一个进程。[torchrun 文档](https://docs.pytorch.org/docs/2.9/elastic/run.html)
-
-```bash
-bash train_2gpu.sh --output runs/dy_x4
-```
-
-显存不足时，可从新目录用 `--batch 2` 起一轮，正式训练期间保留同一配置。`last.pt` 保存模型、优化器和调度器，支持从最近完成的轮次继续。继续训练时沿用启动参数、设备数和数据集。
-
-```bash
-bash train_2gpu.sh --output runs/dy_x4 --resume runs/dy_x4/last.pt
-```
+`last.pt` 保存模型、优化器和调度器。用 `--resume runs/dy_x4/last.pt --output runs/dy_x4` 从已完成的轮次继续，并沿用原启动设置和数据路径。
 
 ## 验证、测试和出图
 
-`metrics.csv` 记录每轮验证集 RGB PSNR、SSIM 和相同 LR 的双三次插值基线。`best.pt` 按验证 PSNR 选择。指标对每张图取平均，并裁去外侧 4 个 HR 像元。正式训练结束后用独立测试集评估一次。
+`metrics.csv` 记录每轮验证集 RGB PSNR、SSIM 和同一 LR 的双三次插值基线。`best.pt` 按验证 PSNR 选择。指标对每张图取平均，并裁去外侧 4 个 HR 像元。训练结束后可在有相同环境的机器上评估独立测试集。
 
 ```bash
-python train.py eval --checkpoint runs/dy_x4/best.pt --split test
-```
+python train.py eval --data-root "$DATA_ROOT" --checkpoint runs/dy_x4/best.pt --split test
 
-用训练包里任意一张四波段 LR 切片试推理。输出保留投影和地理范围，并写为 3 波段 RGB GeoTIFF。
-
-```bash
-LR_FILE="$(find data/x4/test/LR -maxdepth 1 -name '*.tif' -print -quit)"
+LR_FILE="$(find "$DATA_ROOT/x4/test/LR" -maxdepth 1 -name '*.tif' -print -quit)"
 python predict.py --checkpoint runs/dy_x4/best.pt \
   --input "$LR_FILE" --output runs/dy_x4/example_sr.tif
 ```
 
+推理输出为保留投影和地理范围的 3 波段 RGB GeoTIFF。若权重来自 K3s，填写实际的权重路径，例如 `dongying-runs/dy_x4/best.pt`。
+
 ## 小样本模型
 
-默认方法是 CVPRW 2026 的 FraIR 在东营四波段数据上的适配。使用公开的 SwinIR-S ×4 权重初始化，冻结主干。在注意力和前馈网络前加入论文的低秩重参数化形式，并学习卫星四波段到 RGB 的映射与颜色校正。默认可训练 14,667 个参数，约占模型参数的 1.55%。[FraIR 论文](https://openaccess.thecvf.com/content/CVPR2026W/NTIRE/papers/Korkmaz_FraIR_Fourier_Recomposition_Adapter_for_Image_Restoration_CVPRW_2026_paper.pdf) · [SwinIR 官方权重](https://github.com/JingyunLiang/SwinIR/releases/tag/v0.0)
+默认方法是 CVPRW 2026 的 FraIR 在东营四波段数据上的适配。使用公开的 SwinIR-S ×4 权重初始化，冻结主干。在注意力和前馈网络前加入论文的低秩重参数化形式，并学习卫星四波段到 RGB 的映射与颜色校正。默认可训练 14,667 个参数，约占模型参数的 1.55%。 [FraIR 论文](https://openaccess.thecvf.com/content/CVPR2026W/NTIRE/papers/Korkmaz_FraIR_Fourier_Recomposition_Adapter_for_Image_Restoration_CVPRW_2026_paper.pdf) · [SwinIR 官方权重](https://github.com/JingyunLiang/SwinIR/releases/tag/v0.0)
 
-输入按训练集的逐波段 P02/P98 归一化。训练使用 Charbonnier 像素损失和低权重梯度损失，并同步翻转、旋转 LR 与 HR。航空与卫星存在时相和色调差异，东营数据上的效果按独立测试集报告。
-
-用于同一划分下的残差卷积对照时，可执行以下命令。
-
-```bash
-bash train_2gpu.sh --model residual --output runs/dy_x4_residual
-```
+输入按训练集逐波段 P02/P98 归一化。训练使用 Charbonnier 像素损失和低权重梯度损失，并同步翻转、旋转 LR 与 HR。航空与卫星存在时相和色调差异，东营数据上的效果按独立测试集报告。训练残差卷积对照时，附加 `--model residual` 并指定单独的结果目录。
