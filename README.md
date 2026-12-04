@@ -15,9 +15,11 @@
 | `dongying_x4_training.zip` | 提取其中的 `dongying_x4/data/` 作为训练数据 |
 | `k3s_train.sh` | 在指定 GPU 节点创建双卡训练 Job |
 
-以下命令在这四个文件所在目录执行。GPU 节点需要在 K3s 中暴露至少 2 个 `nvidia.com/gpu`。建议给 K3s 的 containerd 存储留约 15 GB 可用空间。镜像自带 CUDA 12.8 运行库，支持 CUDA 13.2 的宿主驱动可以使用，宿主机无需安装 `nvcc`。 [K3s GPU 运行时](https://docs.k3s.io/advanced#nvidia-container-runtime) · [NVIDIA CUDA 兼容性](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
+在 GPU 节点导入镜像并准备数据，在 K3s 控制面或已配置有效 kubeconfig 的机器查询节点和提交 Job。GPU 节点需要在 K3s 中暴露至少 2 个 `nvidia.com/gpu`。建议给 K3s 的 containerd 存储留约 15 GB 可用空间。镜像自带 CUDA 12.8 运行库，支持 CUDA 13.2 的宿主驱动可以使用，宿主机无需安装 `nvcc`。 [K3s GPU 运行时](https://docs.k3s.io/advanced#nvidia-container-runtime) · [NVIDIA CUDA 兼容性](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
 
-### 2. 校验并导入镜像，再解压数据
+### 2. 在 GPU 节点导入镜像并解压数据
+
+在离线训练包所在目录执行。
 
 ```bash
 sha256sum -c dongying_x4_cu128_amd64.tar.sha256
@@ -28,18 +30,25 @@ unzip -n dongying_x4_training.zip 'dongying_x4/data/*'
 DATA_ROOT="$PWD/dongying_x4/data"
 RUN_ROOT="$PWD/dongying-runs"
 mkdir -p "$RUN_ROOT"
+printf 'DATA_ROOT=%s\nRUN_ROOT=%s\n' "$DATA_ROOT" "$RUN_ROOT"
+```
 
+记下两个绝对路径。镜像、数据和结果目录应位于同一 GPU 节点。镜像已在该节点导入且标签可查时，可以跳过重复导入。 [K3s 镜像导入](https://docs.k3s.io/add-ons/import-images)
+
+### 3. 通过控制面提交双卡检查
+
+在 K3s 控制面或已配置有效 kubeconfig 的机器执行以下命令。如果 GPU 节点上的 `kubectl` 连接 `localhost:8080` 失败，先切换到能访问集群 API 的机器。 [K3s 集群访问](https://docs.k3s.io/cluster-access)
+
+```bash
 k3s kubectl get nodes -o 'custom-columns=NODE:.metadata.name,GPU:.status.allocatable.nvidia\.com/gpu'
 ```
 
-镜像、数据和结果目录应位于同一个 GPU 节点。镜像已在该节点导入且标签可查时，可以跳过重复导入。 [K3s 镜像导入](https://docs.k3s.io/add-ons/import-images)
-
-### 3. 先跑一轮双卡检查
-
-把 `GPU_NODE` 换成上一步显示的节点名。检查任务使用 16 对训练样本和 4 对验证样本，结果写到 `dongying-runs/smoke/`。
+在 `k3s_train.sh` 所在目录执行以下命令。将 `GPU_NODE` 换成上面查到的节点名，`DATA_ROOT` 和 `RUN_ROOT` 填第 2 步记下的 **GPU 节点绝对路径**。如果在不同机器提交 Job，依然使用 GPU 节点上的路径。检查任务使用 16 对训练样本和 4 对验证样本。
 
 ```bash
 GPU_NODE='实际的 GPU 节点名'
+DATA_ROOT='/GPU节点上的绝对路径/dongying_x4/data'
+RUN_ROOT='/GPU节点上的绝对路径/dongying-runs'
 SR_JOB_NAME=dongying-x4-smoke bash k3s_train.sh "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
   --epochs 1 --limit-train 16 --limit-val 4 --output /runs/smoke
 k3s kubectl logs -f job/dongying-x4-smoke
