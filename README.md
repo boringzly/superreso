@@ -104,6 +104,29 @@ python predict.py --checkpoint runs/dy_x4/best.pt \
 
 推理输出为保留投影和地理范围的 3 波段 RGB GeoTIFF。若权重来自 K3s，填写实际的权重路径，例如 `dongying-runs/dy_x4/best.pt`。
 
+## 清晰度对照
+
+同一份数据上，先用已完成的 64×64 LR 裁块、梯度损失权重 0.05 的 FraIR 作为基线。对照组用 96×96 的 LR 裁块（对应 384×384 HR），将梯度损失权重调到 0.20，每卡批大小保持 4。保留每 15 轮的权重，便于按验证集的边缘表现挑选结果。
+
+继续用原离线镜像。在 K3s 控制面沿用第 3 步设置的变量，给对照组单独的 Job 名称与输出目录。
+
+```bash
+SR_JOB_NAME=dongying-x4-detail bash k3s_train.sh "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
+  --epochs 60 --batch 4 --crop 96 --edge-weight 0.20 --save-every 15 --output /runs/dy_x4_detail
+k3s kubectl logs -f job/dongying-x4-detail
+```
+
+训练结束后，在有 PyTorch 和本仓库 Python 依赖的机器上执行。把 `BASELINE` 设为上一轮的权重路径，`DETAIL` 设为本轮结果目录。
+
+```bash
+BASELINE='/实际路径/dongying-runs/dy_x4/best.pt'
+DETAIL='/实际路径/dongying-runs/dy_x4_detail'
+python compare_detail.py --data-root "$DATA_ROOT" --split val \
+  "$BASELINE" "$DETAIL/best.pt" "$DETAIL"/epoch_*.pt
+```
+
+对照脚本报告 PSNR、SSIM 和边缘精确率、召回率及 F1，同时给出原始双三次与基于训练集线性校色的双三次分数。边缘使用航片亮度梯度的第 90 百分位作阈值（最低为 2/255），匹配容许各方向相差 2 个 HR 像元。挑选权重时结合 F1、精确率和同位置的道路、建筑、岸线局部图。确定权重后再用 `--split test` 评估。
+
 ## 小样本模型
 
 默认方法是 CVPRW 2026 的 FraIR 在东营四波段数据上的适配。使用公开的 SwinIR-S ×4 权重初始化，冻结主干。在注意力和前馈网络前加入论文的低秩重参数化形式，并学习卫星四波段到 RGB 的映射与颜色校正。默认可训练 14,667 个参数，约占模型参数的 1.55%。 [FraIR 论文](https://openaccess.thecvf.com/content/CVPR2026W/NTIRE/papers/Korkmaz_FraIR_Fourier_Recomposition_Adapter_for_Image_Restoration_CVPRW_2026_paper.pdf) · [SwinIR 官方权重](https://github.com/JingyunLiang/SwinIR/releases/tag/v0.0)
