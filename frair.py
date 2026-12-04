@@ -51,6 +51,10 @@ class FraIRSatelliteSR(nn.Module):
             self.rgb.weight.copy_(torch.eye(3).view(3, 3, 1, 1))
             self.rgb.bias.zero_()
 
+    def train_reconstruction_only(self):
+        self.requires_grad_(False)
+        self.backbone.upsample.requires_grad_(True)
+
     def forward(self, lr: torch.Tensor) -> torch.Tensor:
         rgb = self.spectral(lr).clamp(0, 1)
         return self.rgb(self.backbone(rgb))

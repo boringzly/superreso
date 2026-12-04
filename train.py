@@ -46,6 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
     fit.add_argument('--crop', type=int, default=64, help='LR crop side length in pixels')
     fit.add_argument('--repeats', type=int, default=2, help='Random crops per train tile per epoch')
     fit.add_argument('--model', choices=('frair', 'residual'), default='frair')
+    fit.add_argument('--train-head-only', action='store_true', help='Train only the FraIR ×4 reconstruction head')
     fit.add_argument('--adapter-rank', type=int, default=4)
     fit.add_argument('--pretrained', type=Path, default=DEFAULT_PRETRAINED)
     fit.add_argument('--width', type=int, default=64)
@@ -234,6 +235,8 @@ def fit(args):
         raise ValueError('edge-weight and save-every cannot be negative.')
     if args.edge_regions is not None and args.edge_weight == 0:
         raise ValueError('Aligned gradient supervision requires a positive edge-weight.')
+    if args.train_head_only and args.model != 'frair':
+        raise ValueError('--train-head-only requires the FraIR model.')
     set_runtime(args)
     world = int(os.environ.get('WORLD_SIZE', '1'))
     rank = int(os.environ.get('RANK', '0'))
@@ -261,6 +264,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     pairs, manifest_signature = load_pairs(args.data_root)
     normalization = read_normalization(args.data_root)
     config = {key: getattr(args, key) for key in RESUME_FIELDS}
+    if args.train_head_only:
+        config['train_head_only'] = True
     edge_regions = None
     if args.edge_regions is not None:
         edge_regions, config['edge_regions_sha256'] = read_edge_regions(args.edge_regions, pairs['train'],
@@ -281,6 +286,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         model.load_state_dict(state['model'])
         initialized_from = str(args.init_weights)
         del state
+    if args.train_head_only:
+        model.train_reconstruction_only()
     if device.type == 'cuda':
         model.to(memory_format=torch.channels_last)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
@@ -325,6 +332,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         print(f'model={args.model} trainable={trainable_count:,}/{parameter_count:,} '
               f'train={len(train.pairs)} val={len(val)} GPUs/processes={world} device={device.type} precision={precision} '
               f'LR crop={args.crop} effective batch={args.batch * world} epochs={args.epochs}', flush=True)
+        if args.train_head_only:
+            print('train_scope=reconstruction_head', flush=True)
         if report_edges:
             covered = sum(bool(edge_regions[pair.id]) for pair in train.pairs)
             print(f'aligned_edge_tiles={covered}/{len(train.pairs)} edge_weight={args.edge_weight}', flush=True)

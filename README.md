@@ -149,6 +149,24 @@ SR_SOURCE_DIR="$SOURCE_ROOT" SR_JOB_NAME=dongying-x4-aligned bash k3s_train.sh \
 
 若要重生成掩膜，在安装了 OpenCV 的训练 Python 环境执行 `python prepare_edge_regions.py --data-root "$DATA_ROOT" --output edge_regions.json`。生产训练时直接使用已生成的掩膜。
 
+### 单独微调 ×4 重建头
+
+局部对齐微调在同一批独立测试样本上得到 0.1006 的强边缘 F1，原 FraIR 权重为 0.1015。接下来沿用局部对齐组的初始化、数据、裁块、损失与学习率，切换为 `--train-head-only`。这组只更新 SwinIR 的 ×4 重建卷积（25,968 个参数），冻结 FraIR 适配器、光谱映射和颜色校正。
+
+用 `dongying_x4_head` 源码目录作为 GPU 节点上的 `SOURCE_ROOT`，沿用挂载源码的脚本和原离线镜像。
+
+```bash
+SOURCE_ROOT='/GPU节点上的绝对路径/dongying_x4_head'
+SR_SOURCE_DIR="$SOURCE_ROOT" SR_JOB_NAME=dongying-x4-head bash k3s_train.sh \
+  "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
+  --train-head-only --init-weights /runs/dy_x4_rerun_20261204_014359/best.pt \
+  --edge-regions /training-source/edge_regions.json \
+  --epochs 24 --batch 4 --crop 64 --lr 0.00008 --min-lr 0.000004 \
+  --edge-weight 0.15 --save-every 6 --output /runs/dy_x4_head
+```
+
+启动日志应显示 `train_scope=reconstruction_head` 和 `trainable=25,968/944,295`。按固定验证集选择 `best_edge.pt`，后用独立测试集和同位置放大图对比原 FraIR 及局部对齐微调。续训使用原参数并将 `--init-weights` 换成 `--resume /runs/dy_x4_head/last.pt`。
+
 ## 小样本模型
 
 默认方法是 CVPRW 2026 的 FraIR 在东营四波段数据上的适配。使用公开的 SwinIR-S ×4 权重初始化，冻结主干。在注意力和前馈网络前加入论文的低秩重参数化形式，并学习卫星四波段到 RGB 的映射与颜色校正。默认可训练 14,667 个参数，约占模型参数的 1.55%。 [FraIR 论文](https://openaccess.thecvf.com/content/CVPR2026W/NTIRE/papers/Korkmaz_FraIR_Fourier_Recomposition_Adapter_for_Image_Restoration_CVPRW_2026_paper.pdf) · [SwinIR 官方权重](https://github.com/JingyunLiang/SwinIR/releases/tag/v0.0)
