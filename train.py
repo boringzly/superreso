@@ -16,7 +16,8 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, DistributedSampler
 from filelock import FileLock
 
-from data import LR_SIZE, SCALE, PairedTiles, load_pairs, read_edge_regions, read_normalization, read_pair
+from data import (LR_SIZE, SCALE, PairedTiles, load_pairs, read_edge_regions, read_normalization, read_pair,
+                  registration_source_signature)
 from edge_metrics import StrongEdges
 from model import bicubic_rgb, make_model, robust_loss
 
@@ -59,6 +60,8 @@ def build_parser() -> argparse.ArgumentParser:
     checkpoints = fit.add_mutually_exclusive_group()
     checkpoints.add_argument('--resume', type=Path)
     checkpoints.add_argument('--init-weights', type=Path, help='Start a new optimizer from a trained ×4 checkpoint')
+    checkpoints.add_argument('--init-original-weights', type=Path,
+                             help='Warm-start a registered dataset from its original ×4 checkpoint')
     fit.add_argument('--edge-regions', type=Path, help='Train-only JSON with aligned areas for gradient supervision')
     fit.add_argument('--save-every', type=int, default=0, help='Optional numbered checkpoint interval')
     fit.add_argument('--limit-train', type=int, default=0, help='Use a small subset for a smoke run')
@@ -273,18 +276,23 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
     report_edges = edge_regions is not None
     model_config = ({'architecture': 'frair', 'adapter_rank': args.adapter_rank} if args.model == 'frair'
                     else {'architecture': 'residual', 'width': args.width, 'blocks': args.blocks})
-    initial = args.pretrained if args.model == 'frair' and not (args.resume or args.init_weights) else None
+    initial_checkpoint = args.init_weights or args.init_original_weights
+    initial = args.pretrained if args.model == 'frair' and not (args.resume or initial_checkpoint) else None
     if initial is not None and not initial.is_file():
         raise FileNotFoundError(f'{initial}. Run python fetch_pretrained.py or use the offline image.')
     model = make_model(model_config, pretrained=initial).to(device)
     initialized_from = None
-    if args.init_weights:
-        state = read_checkpoint(args.init_weights, torch.device('cpu'))
-        if (state['manifest_signature'] != manifest_signature or state['normalization'] != normalization
+    initialized_manifest_signature = None
+    if initial_checkpoint:
+        initial_signature = (registration_source_signature(args.data_root, manifest_signature)
+                             if args.init_original_weights else manifest_signature)
+        state = read_checkpoint(initial_checkpoint, torch.device('cpu'))
+        if (state['manifest_signature'] != initial_signature or state['normalization'] != normalization
                 or state['model_config'] != model_config):
-            raise ValueError('Initial weights must match the ×4 dataset and model configuration.')
+            raise ValueError('Initial weights must match the expected ×4 dataset and model configuration.')
         model.load_state_dict(state['model'])
-        initialized_from = str(args.init_weights)
+        initialized_from = str(initial_checkpoint)
+        initialized_manifest_signature = initial_signature
         del state
     if args.train_head_only:
         model.train_reconstruction_only()
@@ -322,6 +330,7 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         best_psnr, history = state['best_psnr'], state['history']
         best_edge_f1 = state.get('best_edge_f1', -math.inf)
         initialized_from = state.get('initialized_from')
+        initialized_manifest_signature = state.get('initialized_manifest_signature')
     wrapped = model
     if world > 1:
         indices = [local_rank] if device.type == 'cuda' else None
@@ -337,7 +346,9 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
         if report_edges:
             covered = sum(bool(edge_regions[pair.id]) for pair in train.pairs)
             print(f'aligned_edge_tiles={covered}/{len(train.pairs)} edge_weight={args.edge_weight}', flush=True)
-        if args.init_weights:
+        if args.init_original_weights:
+            print(f'original_dataset={initialized_manifest_signature} registered_dataset={manifest_signature}', flush=True)
+        if initial_checkpoint:
             baseline = evaluate(model, val_loader, device, report_edges=report_edges)
             edge_line = f" edge F1={baseline['edge_f1']:.4f}" if report_edges else ''
             print(f"initial val PSNR={baseline['psnr']:.3f} dB SSIM={baseline['ssim']:.4f}{edge_line}", flush=True)
@@ -366,6 +377,8 @@ def fit_loop(args, world, rank, local_rank, device, dtype):
                      'scheduler': scheduler.state_dict(), 'scaler': scaler.state_dict(), 'world_size': world, 'precision': precision}
             if initialized_from is not None:
                 state['initialized_from'] = initialized_from
+            if initialized_manifest_signature is not None:
+                state['initialized_manifest_signature'] = initialized_manifest_signature
             if report_edges:
                 state['best_edge_f1'] = best_edge_f1
             if improved:

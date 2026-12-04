@@ -73,6 +73,19 @@ def read_normalization(root: Path) -> dict[str, list[float]]:
     return {'low': low.tolist(), 'high': high.tolist()}
 
 
+def registration_source_signature(root: Path, manifest_signature: str) -> str:
+    provenance_path = root / 'registration_summary.json'
+    if not provenance_path.is_file():
+        raise ValueError('Original-weight initialization needs registration_summary.json in the registered dataset.')
+    provenance = json.loads(provenance_path.read_text(encoding='utf-8-sig'))
+    original = provenance.get('original_manifest_signature')
+    if (provenance.get('scale') != SCALE or provenance.get('registered_manifest_signature') != manifest_signature
+            or provenance.get('heldout_paths_match') is not True or not isinstance(original, str)
+            or len(original) != 64 or original == manifest_signature):
+        raise ValueError('Registration provenance does not match this dataset.')
+    return original
+
+
 def read_edge_regions(path, pairs, manifest_signature):
     raw = path.read_bytes()
     payload = json.loads(raw)

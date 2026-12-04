@@ -161,6 +161,23 @@ SR_SOURCE_DIR="$SOURCE_ROOT" SR_JOB_NAME=dongying-x4-aligned bash k3s_train.sh \
 
 若要重生成掩膜，在安装了 OpenCV 的训练 Python 环境执行 `python prepare_edge_regions.py --data-root "$DATA_ROOT" --output edge_regions.json`。生产训练时直接使用已生成的掩膜。
 
+### 重配准数据的训练对照
+
+新版保留 711 对训练样本，重新采样了其中通过局部校核的 96 对，并按相同规则生成新版边缘掩膜。训练沿用原局部对齐微调的 FraIR 参数组、裁块、批大小、学习率和 24 轮调度。验证和测试使用原有的影像文件，便于比较数据改动带来的效果。
+
+用新版 `data/` 作 `DATA_ROOT`，将新版 `source/` 挂载到容器。通过 `--init-original-weights` 从原数据第 46 轮权重初始化。训练器以 `registration_summary.json` 校验两版数据签名，并为本轮创建新的优化器和学习率调度器。
+
+```bash
+SR_SOURCE_DIR="$SOURCE_ROOT" SR_JOB_NAME=dongying-x4-registered bash k3s_train.sh \
+  "$GPU_NODE" "$DATA_ROOT" "$RUN_ROOT" \
+  --init-original-weights /runs/dy_x4_rerun_20261204_014359/best.pt \
+  --edge-regions /data/edge_regions.json \
+  --epochs 24 --batch 4 --crop 64 --lr 0.00008 --min-lr 0.000004 \
+  --edge-weight 0.15 --save-every 6 --output /runs/dy_x4_registered
+```
+
+用各自数据目录评估旧版与新版权重，按验证集强边缘 F1 选新版候选，再在同一批独立测试影像上复核边缘召回、边缘精确率和道路及房屋的同位置图。续训使用本轮 `last.pt` 和本轮的数据目录、掩膜及参数，将初始化选项换成 `--resume /runs/dy_x4_registered/last.pt`。
+
 ### 单独微调 ×4 重建头
 
 局部对齐微调在同一批独立测试样本上得到 0.1006 的强边缘 F1，原 FraIR 权重为 0.1015。接下来沿用局部对齐组的初始化、数据、裁块、损失与学习率，切换为 `--train-head-only`。这组只更新 SwinIR 的 ×4 重建卷积（25,968 个参数），冻结 FraIR 适配器、光谱映射和颜色校正。
